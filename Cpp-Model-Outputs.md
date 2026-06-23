@@ -1,256 +1,180 @@
-## C++ models
+# C++ Model Outputs
 
-Ordt supports generation of two different C++ model types.  The [[first|Cpp-Model-Outputs#c-device-model]] (using the **-cppmod** command line option) is a representation of the device register storage that can be accessed externally via an read/write address-data api and internally by direct access of field variables.  The [[second|Cpp-Model-Outputs#c-driver-model]] (using the **-cppdrvmod** command line option) models the external view of the register storage as seen from a driver and provides an api to convert a register path string into an address.
+ORDT currently generates two C++ model types:
 
-Note: this page reflects code in version 170405.01
+1. C++ device model (`-cppmod`): register storage model with address-based read/write APIs and direct hierarchical access.
+2. C++ driver model (`-cppdrvmod`): path-to-address resolver used by software/driver code.
 
-***
-***
+This document reflects the generated model in this repository, including listener support and expanded direct-access APIs.
 
-### C++ Device Model
+## C++ Device Model (`-cppmod`)
 
-Specifying the **-cppmod** option on the command line will generate a C++ register model representing the device and write hpp and cpp files to the specified directory.  Register information is accessible via a processor-like read/write api specifying an address and data as appropriate, as well as by directly accessing register field variables.  A register-level mutex is supported to allow management of concurrent access from the write api (automatic lock/unlock on write) and field modifications (manual register lock required to modify). 
+The generated device model provides:
 
-[[images/ordt_cpp_mod_1.png]] 
+1. Hierarchical register classes rooted at `ordt_root`.
+2. Address-based API via `read(addr, ordt_data&)` and `write(addr, ordt_data)`.
+3. Direct model access to register and field objects.
+4. Listener callbacks at regset scope for transaction phases.
+5. Thread-safe register field updates through register mutex locking.
+6. Hierarchical reset via `lock_and_reset()`.
 
+### Core Base Classes
 
-An example Makefile for building a basic test (main.cpp) using clang is shown below...
+Generated in `regmodel/ordtmodel/ordt_pio.hpp`:
 
-     objects = main.o ordt_pio.o ordt_pio_common.o
-     
-     ccomp = clang++ -c -Wall -std=c++11 -stdlib=libc++
-     
-     runtest : $(objects) 
-     	clang++ -stdlib=libc++ -o runtest $(objects) 
-     
-     main.o : main.cpp ordt_pio.hpp ordt_pio_common.hpp
-     	$(ccomp) main.cpp
-     
-     ordt_pio.o : ordt_pio.cpp ordt_pio.hpp ordt_pio_common.hpp
-     	$(ccomp) -D ORDT_PIO_VERBOSE ordt_pio.cpp
-     
-     ordt_pio_common.o : ordt_pio_common.cpp ordt_pio_common.hpp
-     	$(ccomp) ordt_pio_common.cpp
-     
-     clean :
-     	rm runtest $(objects) 
+1. `ordt_addr_elem`
+   - Base address element with range helpers (`containsAddress`, `hasStartAddress`, and related methods).
+2. `ordt_regset : ordt_addr_elem`
+   - Contains child elements and handles address decode.
+   - Listener API:
+     - `void add_listener(ordt_model_base_listener& listener)`
+     - `virtual void notify_listeners(ordt_eval_phase_t phase_t)`
+   - Transaction API:
+     - `int write(const uint64_t& addr, const ordt_data& wdata)`
+     - `int read(const uint64_t& addr, ordt_data& rdata)`
+   - Reset API:
+     - `void lock_and_reset()`
+3. `ordt_reg : ordt_addr_elem`
+   - Register-level mutex (`m_mutex`) and lock helpers:
+     - `void lock()`
+     - `void unlock()`
+   - Direct register data API:
+     - `virtual void write(const ordt_data& wdata)`
+     - `virtual void read(ordt_data& rdata)`
+   - Address-checked API:
+     - `virtual int write(const uint64_t& addr, const ordt_data& wdata)`
+     - `virtual int read(const uint64_t& addr, ordt_data& rdata)`
+   - Reset API:
+     - `virtual void lock_and_reset()`
+4. `ordt_field<T>`
+   - Field-level direct methods:
+     - `T get() const`
+     - `void set(const T& fld_val)`
+     - `void clear()`
+     - `void reset()`
+     - `void lock_and_set(const T& fld_val)`
+     - `void lock_and_clear()`
+5. `ordt_model_base_listener`
+   - Listener base class used for model side effects and monitors.
+   - API:
+     - `virtual void notify(ordt_eval_phase_t phase_t) = 0`
 
-The main.cpp file showing simple model access...
+### Listener Transaction Flow
 
-     // main.cpp
-     #include <iostream>
-     #include "ordt_pio_common.hpp"  // common classes
-     #include "ordt_pio.hpp"  // defines model classes
-     
-     int main()
-     {
-          
-       // --- accessing model using read/write api
-       ordt_root root; // root node of model
-       ordt_data rdata; // read data return type
-       int rc = 0;
-          
-       std::cout << "----------- read register at address 0x4:" << '\n';
-       rc=root.read(0x4, rdata);
-       std::cout << "rc=" << rc << ", size=" << rdata.size() << ", rdata=" << rdata.to_string() << '\n';
-     
-       std::cout << "----------- directly access a field in this register:" << '\n';
-       std::cout << "foo.first_rf.base_reg.fld1=" << std::hex << root.first_rf.base_reg2.fld1.data << '\n';
+Listener notifications are generated at regset transaction boundaries (`ordt_regset::read` and `ordt_regset::write`):
 
-       std::cout << "----------- write 0xffffffff to register at address 0x4:" << '\n';
-       ordt_data wdata(1, 0xffffffff);
-       rc=root.write(0x4, wdata);
-       std::cout << "rc=" << rc << '\n';
-     
-       std::cout << "----------- read register at address 0x4:" << '\n';
-       rc=root.read(0x4, rdata);
-       std::cout << "rc=" << rc << ", size=" << rdata.size() << ", rdata=" << rdata.to_string() << '\n';
-     
-       std::cout << "----------- directly access field post write:" << '\n';
-       std::cout << "foo.first_rf.base_reg.fld1=" << std::hex << root.first_rf.base_reg2.fld1.data << '\n';
-       
-       std::cout << "----------- lock register and directly modify field:" << '\n';
-       {
-         std::lock_guard<std::mutex> lock(root.first_rf.base_reg2.m_mutex);
-         root.first_rf.base_reg2.fld1.data = 0x3;
-       }
-     
-       std::cout << "----------- read register at address 0x4:" << '\n';
-       rc=root.read(0x4, rdata);
-       std::cout << "rc=" << rc << ", size=" << rdata.size() << ", rdata=" << rdata.to_string() << '\n';
-     
-       return 0;
-     }
+1. `notify_listeners(PRE_TRANSACTION)`
+2. child read/write operation
+3. `notify_listeners(POST_TRANSACTION)`
 
-As shown in the example above, the model read/write api uses the ordt_data type to represent registers of arbitrary width.  Some manipulations of the ordt_data class are shown below:
+This enables pre/post hooks for behavior modeling, shadow state updates, and register side-effect logic.
 
-       // --- use of ordt_data for storing wide fields (vector of uint32_t) 
-       ordt_data a;    // new empty data object  
-       std::cout << "size=" << std::hex << a.size() << ", is empty=" << a.empty() << '\n';
-       a.push_back(20);  // update high order word 
-       std::cout << "size=" << a.size() << ", is empty=" << a.empty() << '\n';
-     
-       ordt_data b(4, 0x22); // define data using word count and value
-       std::cout << "size=" << b.size() << ", is empty=" << b.empty() << ", b=" << b.to_string() << '\n';
-       b[2] = 0xff; // update a word
-       std::cout << "size=" << b.size() << ", is empty=" << b.empty() << ", b[3]=" << b[3]  << ", b[2]=" << b[2] << ", b[1]=" << b[1]  << ", b[0]=" << b[0] << '\n';
-       int newdat = 0xf;
-       b.set_slice(20,64,newdat);  // example of setting a slice value at bit location/width
-       std::cout << "size=" << b.size() << ", is empty=" << b.empty() << ", b[3]=" << b[3]  << ", b[2]=" << b[2] << ", b[1]=" << b[1]  << ", b[0]=" << b[0] << '\n';
-     
-       // -- get slices of various types
-       uint_fast8_t small_field = 0;
-       b.get_slice(96, 4, small_field);
-       int outp = 0;
-       outp = outp + small_field;
-       std::cout << "b.get_slice(96, 4, small_field):" << small_field << ", outp=" << outp << '\n';
-     
-       uint32_t uint32_field = 0;
-       b.get_slice(96, 4, uint32_field);
-       std::cout << "b.get_slice(96, 4, uint32_field):" << uint32_field << '\n';
-     
-       uint64_t med_field = 0;
-       b.get_slice(20, 64, med_field);
-       std::cout << "b.get_slice(20, 64, med_field):" << med_field << '\n';
-     
-       // --- copy data to c
-       ordt_data c(b);
-       std::cout << "size=" << c.size() << ", is empty=" << c.empty() << ", c[3]=" << c[3]  << ", c[2]=" << c[2] << ", c[1]=" << c[1]  << ", c[0]=" << c[0] << '\n';
- 
-***
-***
+### Updated Example (from `test/test1.cpp`)
 
-### C++ Driver Model
+```cpp
+#include <iostream>
+#include "ordt_pio_common.hpp"
+#include "ordt_pio.hpp"
+#include "pg_model.hpp"
+#include "ordt_pio_drv.hpp"
 
-Specifying the **-cppdrvmod** option on the command line creates a C++ register model that can convert a specified path string into an address as well as return basic field info.
+int main() {
+  ordt_root root;
+  ordt_drv_root address_generator;
+  ordt_data rdata;
+  uint64_t address = 0;
+  std::list<ordt_drv_field> fields;
 
-[[images/ordt_cpp_mod_2.png]] 
+  // Listener attached at regset scope.
+  pg_model pg_listener(root);
+  root.pg1600_group[0].add_listener(pg_listener);
 
+  // Address-based read.
+  int rc = root.read(0x02838218, rdata);
+  std::cout << "read rc=" << rc << " data=" << rdata.to_string() << "\n";
 
-The **-overlay** command line option can be used to overlay multiple input files in a single driver model with each accessible by tag/id.  The overlay option is intended to allow multiple versions of a register space in a single model while reusing common structures (the overlay option is currently only active when **-cppdrvmod** output is specified).
+  // Direct field access.
+  auto before = root.pg1600_group[0].pg1600_core.cfgs
+                    .rx_soft_reset.rx_misc_sw_rst.get();
+  std::cout << "field before write=0x" << std::hex << before << "\n";
 
-As an example, consider the following two rdl files with minor differences:
-[[images/overlay_diff.png]]
+  // Address-based write.
+  rc = root.write(0x02838218, ordt_data(1, 0xffffffff));
+  std::cout << "write rc=" << rc << "\n";
 
-Running the following ordt command...
+  auto after = root.pg1600_group[0].pg1600_core.cfgs
+                   .rx_soft_reset.rx_misc_sw_rst.get();
+  std::cout << "field after write=0x" << std::hex << after << "\n";
 
-     ordt -cppdrvmod output_cppdrv -overlay v2 file2.rdl file1.rdl
-Results in the following console output
+  // Lock-aware direct update.
+  root.pg1600_group[0].pg1600_core.cfgs
+      .rx_soft_reset.rx_misc_sw_rst.lock_and_set(0x1);
 
-     Open Register Design Tool, version=170405.01, input=...file1.rdl
-     Ordt: building C++ driver model...
-     *** INFO ***: Overlay 0 total processed instances=9, unique instances=6, duplicate instances=3
-     Ordt: processing overlay file ...file2.rdl...
-     *** INFO ***: Overlay 1 total processed instances=10, unique instances=3, duplicate instances=7
-     Ordt: writing C++ driver model file output_cppdrv/ordt_pio_common.hpp...
-     Ordt: writing C++ driver model file output_cppdrv/ordt_pio_common.cpp...
-     Ordt: writing C++ driver model file output_cppdrv/ordt_pio_drv.hpp...
-     Ordt: writing C++ driver model file output_cppdrv/ordt_pio_drv.cpp...
-     Ordt complete Wed Apr 05 12:40:25 EDT 2017
-Note that the second file processes one additional instance (new_reg1) and adds only 3 unique instances to the model (new_reg1 and its parent register sets).
+  // Path-to-address resolution using driver model.
+  rc = address_generator.get_address(
+      "kx_pg_mod",
+      "kx_pg_mod.pg1600_group[0].pg1600_core.cfgs.rx_soft_reset",
+      address,
+      fields);
 
-An example Makefile for building a basic test (main.cpp) using clang is shown below...
+  if (!rc) {
+    root.write(address, {0xa5a5a5a5});
+  }
 
-     objects = main.o ordt_pio_drv.o ordt_pio_common.o
-     
-     ccomp = clang++ -c -Wall -std=c++11 -stdlib=libc++
-     
-     runtest : $(objects) 
-     	clang++ -stdlib=libc++ -o runtest $(objects) 
-     
-     main.o : main.cpp ordt_pio_drv.hpp ordt_pio_common.hpp
-     	$(ccomp) main.cpp
-     
-     ordt_pio_drv.o : ordt_pio_drv.cpp ordt_pio_drv.hpp ordt_pio_common.hpp
-     	$(ccomp) -D ORDT_PIO_DRV_VERBOSE ordt_pio_drv.cpp
-     
-     ordt_pio_common.o : ordt_pio_common.cpp ordt_pio_common.hpp
-     	$(ccomp) ordt_pio_common.cpp
-     
-     clean :
-     	rm runtest $(objects) 
+  // Hierarchical reset.
+  root.pg1600_group[0].pg1600_core.lock_and_reset();
+}
+```
 
-The main.cpp file showing simple model access...
+### Listener Example
 
-	// main.cpp
-	#include <iostream>
-	#include <string>
-	#include "ordt_pio_common.hpp"  // common classes
-	#include "ordt_pio_drv.hpp"  // defines model classes
-	
-	int main()
-	{
-	
-	  // --- access model using get_address call
-	
-	  ordt_drv_root root; // root node of model
-	  int rc = 0;
-	  uint64_t address = 0;
-	  std::list<ordt_drv_field> fields;
-	
-	  std::string path = "bad_path.bad_path2[2].reg";
-	  std::cout << "----------- get register address using an invalid tag, path: " << path << '\n';
-	  rc = root.get_address("badtag", path, address, fields);
-	  std::cout << "rc=" << rc << ", addr=0x" << std::hex << address << '\n';
-	
-	  std::cout << "----------- read tags defined in this model" << '\n';
-	  std::vector<std::string> tags = root.get_tags();
-	  for (int i=0; i<tags.size(); i++) std::cout << "tag idx=" << i << ", tag=" << tags.at(i) << '\n';
-	
-	  std::cout << "----------- get register address using root tag, path: " << path << '\n';
-	  rc = root.get_address("foo", path, address, fields);
-	  std::cout << "rc=" << rc << ", addr=0x" << std::hex << address << '\n';
-	
-	  std::cout << "----------- get register address using second tag, path: " << path << '\n';
-	  rc = root.get_address("v2", path, address, fields);
-	  std::cout << "rc=" << rc << ", addr=0x" << std::hex << address << '\n';
-	
-	  path = "foo.first_rf.base_reg3";
-	  std::cout << "----------- get register address using root tag, path: " << path << '\n';
-	  rc = root.get_address("foo", path, address, fields);
-	  std::cout << "rc=" << rc << ", addr=0x" << std::hex << address << '\n';
-	
-	  std::cout << "----------- get register address using second tag, path: " << path << '\n';
-	  rc = root.get_address("v2", path, address, fields);
-	  std::cout << "rc=" << rc << ", addr=0x" << std::hex << address << '\n';
-	
-	  std::cout << "----------- show fields in this register" << '\n';
-	  for (auto &fld: fields) std::cout << "name=" << fld.m_name << ", idx=" << fld.m_loidx << ", width=" << fld.m_width << ", read=" << fld.m_readable << ", write=" << fld.m_writeable << '\n';
-	
-	  path = "foo.first_rf.new_reg1";
-	  std::cout << "----------- get register address using root tag, path: " << path << '\n';
-	  rc = root.get_address("foo", path, address, fields);
-	  std::cout << "rc=" << rc << ", addr=0x" << std::hex << address << '\n';
-	
-	  std::cout << "----------- get register address using second tag, path: " << path << '\n';
-	  rc = root.get_address("v2", path, address, fields);
-	  std::cout << "rc=" << rc << ", addr=0x" << std::hex << address << '\n';
-	  return 0;
-	}
-Results in the following output...
+The repository includes a simple listener class:
 
-	----------- get register address using an invalid tag, path: bad_path.bad_path2[2].reg
-	--> invalid tag: badtag
-	rc=2, addr=0x0
-	----------- read tags defined in this model
-	tag idx=0, tag=foo
-	tag idx=1, tag=v2
-	----------- get register address using root tag, path: bad_path.bad_path2[2].reg
-	--> unable to find child bad_path2 in regset foo
-	rc=8, addr=0x0
-	----------- get register address using second tag, path: bad_path.bad_path2[2].reg
-	--> unable to find child bad_path2 in regset foo
-	rc=8, addr=0x0
-	----------- get register address using root tag, path: foo.first_rf.base_reg3
-	rc=0, addr=0x8
-	----------- get register address using second tag, path: foo.first_rf.base_reg3
-	rc=0, addr=0x14
-	----------- show fields in this register
-	name=fld1, idx=0, width=a, read=1, write=1
-	name=fld2, idx=f, width=1, read=1, write=1
-	name=fld3, idx=19, width=1, read=1, write=1
-	----------- get register address using root tag, path: foo.first_rf.new_reg1
-	--> unable to find child new_reg1 in regset first_rf
-	rc=8, addr=0x0
-	----------- get register address using second tag, path: foo.first_rf.new_reg1
-	rc=0, addr=0x8
+```cpp
+class pg_model : public ordt_model_base_listener {
+ public:
+  pg_model(ordt_regset& _regset);
+  virtual void notify(ordt_eval_phase_t phase_t) override;
+};
+```
+
+`notify()` receives `PRE_TRANSACTION` and `POST_TRANSACTION`, allowing model-aware logic around reads/writes.
+
+### Build and Run
+
+From `regmodel/`:
+
+```bash
+make test1
+./test1
+```
+
+The provided `Makefile` compiles `test/test1.cpp` together with the generated model files and listener implementation.
+
+## C++ Driver Model (`-cppdrvmod`)
+
+The generated driver model resolves hierarchical register paths into addresses and optional field metadata.
+
+Primary API (`ordt_drv_root`):
+
+```cpp
+int get_address(const std::string& tag,
+                const std::string& path,
+                uint64_t& address,
+                std::list<ordt_drv_field>& fields);
+std::vector<std::string> get_tags();
+```
+
+Typical use:
+
+1. Get overlay/root tag list with `get_tags()`.
+2. Resolve register path to address with `get_address(...)`.
+3. Use resolved address with `ordt_root.read/write`.
+
+The helper wrappers in `test/ordt_wrapper.cpp` demonstrate string-path based `read(path, rdata)` and `write(path, wdata)` built on top of `ordt_drv_root` + `ordt_root`.
+
+## Notes
+
+1. `ordt_data` continues to represent arbitrary register widths as word vectors.
+2. For direct field updates, prefer lock-aware methods (`lock_and_set`, `lock_and_clear`) when concurrent access is possible.
+3. Listener registration is reference-based (`add_listener`), so listener object lifetime must exceed the period in which callbacks can occur.
